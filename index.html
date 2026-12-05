@@ -706,6 +706,28 @@
         .trim();
     }
 
+    function getStudentAbsenOrderMap() {
+      const map = new Map();
+      (state.students || []).forEach((s, idx) => {
+        const key = `${normalizeClassForMatch(s.kelas)}|${normalizeNameForMatch(s.nama)}`;
+        if (!map.has(key)) {
+          map.set(key, Number(s.absen) > 0 ? Number(s.absen) : idx + 1);
+        }
+      });
+      return map;
+    }
+
+    function getStudentAbsenRank(nama, kelas, orderMap = null) {
+      const m = orderMap || getStudentAbsenOrderMap();
+      const exactKey = `${normalizeClassForMatch(kelas)}|${normalizeNameForMatch(nama)}`;
+      if (m.has(exactKey)) return m.get(exactKey);
+      const targetName = normalizeNameForMatch(nama);
+      for (const [k, rank] of m.entries()) {
+        if (k.endsWith(`|${targetName}`)) return rank;
+      }
+      return 999999;
+    }
+
     function findMatchingPgRecord(nama, kelas) {
       const list = state.pgScores || [];
       if (list.length === 0) return null;
@@ -733,8 +755,27 @@
       return found || null;
     }
 
+    function getStudentAbsenOrderMap() {
+      const orderMap = new Map();
+      const classCounters = new Map();
+      (state.students || []).forEach((s) => {
+        const normName = normalizeNameForMatch(s.nama);
+        const normClass = normalizeClassForMatch(s.kelas);
+        if (!normName) return;
+        const currentCount = (classCounters.get(normClass) || 0) + 1;
+        classCounters.set(normClass, currentCount);
+        const absenNum = Number(s.absen) > 0 ? Number(s.absen) : currentCount;
+        orderMap.set(`${normName}|${normClass}`, absenNum);
+        if (!orderMap.has(`${normName}|`)) {
+          orderMap.set(`${normName}|`, absenNum);
+        }
+      });
+      return orderMap;
+    }
+
     function normalizeAndMergeRecaps(list) {
       const map = new Map();
+      const absenMap = getStudentAbsenOrderMap();
       // Pastikan siswa yang baru punya nilai PG juga bisa digabungkan bila sudah ada di rekap
       (list || []).forEach((item) => {
         if (!item) return;
@@ -787,10 +828,15 @@
         const totalUraian = Object.values(existing.scoresByNo).reduce((acc, v) => acc + (Number(v) || 0), 0);
         existing.totalSkor = roundScore(totalUraian);
         existing.nilaiAkhir = roundScore((Number(existing.nilaiPg) || 0) + existing.totalSkor);
+        const normName = normalizeNameForMatch(nama);
+        const normClass = normalizeClassForMatch(kelas);
+        const absenIndex = absenMap.get(`${normName}|${normClass}`) ?? absenMap.get(`${normName}|`) ?? 9999;
+        existing.absenOrder = absenIndex;
         map.set(key, existing);
       });
       return Array.from(map.values()).sort((a, b) => {
-        if (a.kelas !== b.kelas) return a.kelas.localeCompare(b.kelas);
+        if (a.kelas !== b.kelas) return a.kelas.localeCompare(b.kelas, undefined, { numeric: true });
+        if (a.absenOrder !== b.absenOrder) return a.absenOrder - b.absenOrder;
         return a.nama.localeCompare(b.nama);
       });
     }
@@ -1195,7 +1241,7 @@
       let filtered = state.students;
       if (state.currentStudentClass && !state.showAllStudentsInDropdown && !effectiveQuery) {
         filtered = state.students.filter((s) => s.kelas === state.currentStudentClass);
-        if (infoEl) infoEl.textContent = `Menampilkan ${filtered.length} siswa kelas ${state.currentStudentClass}`;
+        if (infoEl) infoEl.textContent = `Menampilkan ${filtered.length} siswa kelas ${state.currentStudentClass} (urut absen)`;
         if (toggleBtn) {
           toggleBtn.classList.remove("hidden");
           toggleBtn.textContent = "Tampilkan Semua";
@@ -1221,12 +1267,16 @@
       }
 
       listEl.innerHTML = filtered
-        .map((s) => {
+        .map((s, idx) => {
           const isSelected = s.nama === state.currentStudentName && s.kelas === state.currentStudentClass;
+          const noAbsen = s.absen || idx + 1;
           return `
             <button type="button" onclick="selectStudentFromDropdown('${escapeHtml(s.nama).replace(/'/g, "\\'")}', '${escapeHtml(s.kelas).replace(/'/g, "\\'")}')"
               class="w-full px-4 py-2.5 text-left flex items-center justify-between gap-2 hover:bg-blue-50/70 transition-colors ${isSelected ? "bg-blue-50/90" : ""}">
-              <span class="text-xs sm:text-sm font-bold text-slate-800 truncate">${escapeHtml(s.nama)}</span>
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="w-6 text-[11px] font-bold text-slate-400 shrink-0">${noAbsen}.</span>
+                <span class="text-xs sm:text-sm font-bold text-slate-800 truncate">${escapeHtml(s.nama)}</span>
+              </div>
               <div class="flex items-center gap-1.5 shrink-0">
                 ${isSelected ? `<span class="px-2 py-0.5 rounded-full bg-[#1A47E8] text-white text-[10px] font-bold">Dipilih</span>` : ""}
                 <span class="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[11px] font-bold">${escapeHtml(s.kelas || "-")}</span>
@@ -1262,6 +1312,7 @@
             return showToast("File Excel kosong atau tidak memiliki baris data.", "warning");
           }
           const header = (rows[0] || []).map((c) => String(c || "").trim().toLowerCase());
+          let noCol = header.findIndex((c) => c === "no" || c.includes("absen") || c.includes("urut"));
           let namaCol = header.findIndex((c) => c.includes("nama") || c.includes("siswa") || c.includes("peserta"));
           let kelasCol = header.findIndex((c) => c.includes("kelas") || c.includes("rombel"));
           if (namaCol === -1) namaCol = rows[0].length >= 3 ? 1 : 0;
@@ -1269,6 +1320,7 @@
 
           const imported = [];
           const seen = new Set();
+          const perClassCounter = {};
           for (let i = 1; i < rows.length; i++) {
             const nama = String(rows[i][namaCol] || "").trim();
             const kelas = kelasCol >= 0 ? String(rows[i][kelasCol] || "").trim() : "";
@@ -1276,7 +1328,10 @@
             const key = `${nama.toLowerCase()}|${kelas.toLowerCase()}`;
             if (!seen.has(key)) {
               seen.add(key);
-              imported.push({ nama, kelas });
+              perClassCounter[kelas] = (perClassCounter[kelas] || 0) + 1;
+              const parsedNo = noCol >= 0 ? Number(rows[i][noCol]) : NaN;
+              const absen = !isNaN(parsedNo) && parsedNo > 0 ? parsedNo : perClassCounter[kelas];
+              imported.push({ absen, nama, kelas });
             }
           }
 
@@ -1286,7 +1341,8 @@
 
           state.students = imported;
           state.studentsImported = true;
-          const classes = [...new Set(imported.map((s) => s.kelas).filter(Boolean))].sort();
+          state.recaps = normalizeAndMergeRecaps(state.recaps);
+          const classes = [...new Set(imported.map((s) => s.kelas).filter(Boolean))].sort((a, b) => a.localeCompare(b, "id", { numeric: true }));
           if (classes.length > 0 && !classes.includes(state.currentStudentClass)) {
             state.currentStudentClass = classes[0];
           }
@@ -1295,7 +1351,7 @@
           if (state.cloudConfig.gasUrl && state.cloudConfig.autoSync) {
             syncAppConfigToCloud({ silent: true });
           }
-          showToast(`${imported.length} siswa berhasil diimpor dari Excel!`, "success");
+          showToast(`${imported.length} siswa berhasil diimpor & rekap otomatis diurutkan sesuai absen per kelas!`, "success");
         } catch (err) {
           showToast("Gagal membaca file Excel: " + err.message, "error");
         } finally {
@@ -3014,8 +3070,12 @@ ${teksSoal}`;
         "  sheet.getRange(1, 1, 1, 3).setBackground('#1A47E8').setFontColor('#FFFFFF').setFontWeight('bold');",
         "  sheet.setFrozenRows(1);",
         "  if (students && students.length > 0) {",
-        "    const rows = students.map(function(s, idx) {",
-        "      return [idx + 1, String(s.nama || '').trim(), String(s.kelas || '-').trim()];",
+        "    const perKelasNo = {};",
+        "    const rows = students.map(function(s) {",
+        "      const kls = String(s.kelas || '-').trim();",
+        "      perKelasNo[kls] = (perKelasNo[kls] || 0) + 1;",
+        "      const noAbsen = (Number(s.absen) > 0) ? Number(s.absen) : perKelasNo[kls];",
+        "      return [noAbsen, String(s.nama || '').trim(), kls];",
         "    });",
         "    sheet.getRange(2, 1, rows.length, 3).setValues(rows);",
         "  }",
@@ -3036,12 +3096,14 @@ ${teksSoal}`;
         "  if (!sheet || sheet.getLastRow() < 2) return [];",
         "  const vals = sheet.getDataRange().getValues();",
         "  const header = (vals[0] || []).map(function(c) { return String(c || '').trim().toLowerCase(); });",
+        "  let noCol = header.findIndex(function(c) { return c === 'no' || c.indexOf('absen') !== -1 || c.indexOf('urut') !== -1; });",
         "  let namaCol = header.findIndex(function(c) { return c.indexOf('nama') !== -1 || c.indexOf('siswa') !== -1 || c.indexOf('peserta') !== -1; });",
         "  let kelasCol = header.findIndex(function(c) { return c.indexOf('kelas') !== -1 || c.indexOf('rombel') !== -1 || c.indexOf('class') !== -1; });",
         "  if (namaCol === -1) namaCol = (vals[0] && vals[0].length >= 3) ? 1 : 0;",
         "  if (kelasCol === -1) kelasCol = (vals[0] && vals[0].length >= 3) ? 2 : 1;",
         "  const list = [];",
         "  const seen = {};",
+        "  const perKelasNo = {};",
         "  for (let i = 1; i < vals.length; i++) {",
         "    const nama = String(vals[i][namaCol] || '').trim();",
         "    const kelasRaw = kelasCol >= 0 ? String(vals[i][kelasCol] || '').trim() : '';",
@@ -3050,10 +3112,81 @@ ${teksSoal}`;
         "    const key = nama.toLowerCase() + '|' + kelas.toLowerCase();",
         "    if (!seen[key]) {",
         "      seen[key] = true;",
-        "      list.push({ nama: nama, kelas: kelas });",
+        "      perKelasNo[kelas] = (perKelasNo[kelas] || 0) + 1;",
+        "      const parsedNo = noCol >= 0 ? Number(vals[i][noCol]) : NaN;",
+        "      const absen = (!isNaN(parsedNo) && parsedNo > 0) ? parsedNo : perKelasNo[kelas];",
+        "      list.push({ absen: absen, nama: nama, kelas: kelas });",
         "    }",
         "  }",
         "  return list;",
+        "}",
+        "",
+        "function buatPetaUrutanAbsen(ss) {",
+        "  const siswaList = bacaDaftarSiswaDariSheet(ss);",
+        "  const map = {};",
+        "  for (let i = 0; i < siswaList.length; i++) {",
+        "    const klsNorm = String(siswaList[i].kelas || '').toLowerCase().replace(/[^a-z0-9]/g, '');",
+        "    const namaNorm = String(siswaList[i].nama || '').toLowerCase().replace(/[^a-z0-9\\s]/g, ' ').replace(/\\s+/g, ' ').trim();",
+        "    const key = klsNorm + '|' + namaNorm;",
+        "    if (map[key] === undefined) {",
+        "      map[key] = (Number(siswaList[i].absen) > 0) ? Number(siswaList[i].absen) : (i + 1);",
+        "    }",
+        "  }",
+        "  return map;",
+        "}",
+        "",
+        "function cariUrutanAbsenSiswa(orderMap, nama, kelas) {",
+        "  const klsNorm = String(kelas || '').toLowerCase().replace(/[^a-z0-9]/g, '');",
+        "  const namaNorm = String(nama || '').toLowerCase().replace(/[^a-z0-9\\s]/g, ' ').replace(/\\s+/g, ' ').trim();",
+        "  const exactKey = klsNorm + '|' + namaNorm;",
+        "  if (orderMap[exactKey] !== undefined) return orderMap[exactKey];",
+        "  const suffix = '|' + namaNorm;",
+        "  const keys = Object.keys(orderMap);",
+        "  for (let i = 0; i < keys.length; i++) {",
+        "    if (keys[i].slice(-suffix.length) === suffix) return orderMap[keys[i]];",
+        "  }",
+        "  return 999999;",
+        "}",
+        "",
+        "function urutkanSheetRekapDanDetail(ss) {",
+        "  const orderMap = buatPetaUrutanAbsen(ss);",
+        "  const rekSheet = ss.getSheetByName(NAMA_SHEET_REKAP);",
+        "  if (rekSheet && rekSheet.getLastRow() >= 3) {",
+        "    const numRows = rekSheet.getLastRow() - 1;",
+        "    const numCols = rekSheet.getLastColumn();",
+        "    const data = rekSheet.getRange(2, 1, numRows, numCols).getValues();",
+        "    data.sort(function(a, b) {",
+        "      const klsA = String(a[2] || '').trim();",
+        "      const klsB = String(b[2] || '').trim();",
+        "      const cmpKls = klsA.localeCompare(klsB, 'id', { numeric: true });",
+        "      if (cmpKls !== 0) return cmpKls;",
+        "      const rankA = cariUrutanAbsenSiswa(orderMap, a[1], klsA);",
+        "      const rankB = cariUrutanAbsenSiswa(orderMap, b[1], klsB);",
+        "      if (rankA !== rankB) return rankA - rankB;",
+        "      return String(a[1] || '').localeCompare(String(b[1] || ''), 'id');",
+        "    });",
+        "    rekSheet.getRange(2, 1, numRows, numCols).setValues(data);",
+        "  }",
+        "",
+        "  const detSheet = ss.getSheetByName(NAMA_SHEET_DETAIL);",
+        "  if (detSheet && detSheet.getLastRow() >= 3) {",
+        "    const numRowsD = detSheet.getLastRow() - 1;",
+        "    const numColsD = detSheet.getLastColumn();",
+        "    const dataD = detSheet.getRange(2, 1, numRowsD, numColsD).getValues();",
+        "    dataD.sort(function(a, b) {",
+        "      const klsA = String(a[2] || '').trim();",
+        "      const klsB = String(b[2] || '').trim();",
+        "      const cmpKls = klsA.localeCompare(klsB, 'id', { numeric: true });",
+        "      if (cmpKls !== 0) return cmpKls;",
+        "      const rankA = cariUrutanAbsenSiswa(orderMap, a[1], klsA);",
+        "      const rankB = cariUrutanAbsenSiswa(orderMap, b[1], klsB);",
+        "      if (rankA !== rankB) return rankA - rankB;",
+        "      const cmpNama = String(a[1] || '').localeCompare(String(b[1] || ''), 'id');",
+        "      if (cmpNama !== 0) return cmpNama;",
+        "      return (Number(String(a[3] || '').replace(/[^0-9]/g, '')) || 0) - (Number(String(b[3] || '').replace(/[^0-9]/g, '')) || 0);",
+        "    });",
+        "    detSheet.getRange(2, 1, numRowsD, numColsD).setValues(dataD);",
+        "  }",
         "}",
         "",
         "function simpanKeSheetSoal(ss, questions) {",
@@ -3084,6 +3217,7 @@ ${teksSoal}`;
         "  if (Array.isArray(config.questions)) {",
         "    simpanKeSheetSoal(ss, config.questions);",
         "  }",
+        "  urutkanSheetRekapDanDetail(ss);",
         "}",
         "",
         "function ambilSemuaData(ss) {",
@@ -3225,7 +3359,60 @@ ${teksSoal}`;
         "  if (foundRekRow > 0) rekSheet.getRange(foundRekRow, 1, 1, 8).setValues([rekData]);",
         "  else rekSheet.appendRow(rekData);",
         "",
+        "  urutkanSheetRekapDanDetail(ss);",
+        "",
         "  return { driveLinks: driveLinks, nilaiPg: nilaiPg, nilaiAkhir: nilaiAkhir };",
+        "}",
+        "",
+        "function urutkanSheetRekapDanDetail(ss) {",
+        "  const siswaList = bacaDaftarSiswaDariSheet(ss);",
+        "  const absenMap = {};",
+        "  const classCounters = {};",
+        "  for (let i = 0; i < siswaList.length; i++) {",
+        "    const nName = String(siswaList[i].nama || '').toLowerCase().replace(/[^a-z0-9\\s]/g, ' ').replace(/\\s+/g, ' ').trim();",
+        "    const nClass = String(siswaList[i].kelas || '').toLowerCase().replace(/[^a-z0-9]/g, '').trim();",
+        "    if (!nName) continue;",
+        "    classCounters[nClass] = (classCounters[nClass] || 0) + 1;",
+        "    absenMap[nName + '|' + nClass] = classCounters[nClass];",
+        "    if (!absenMap[nName + '|']) absenMap[nName + '|'] = classCounters[nClass];",
+        "  }",
+        "  function getOrder(nama, kelas) {",
+        "    const nName = String(nama || '').toLowerCase().replace(/[^a-z0-9\\s]/g, ' ').replace(/\\s+/g, ' ').trim();",
+        "    const nClass = String(kelas || '').toLowerCase().replace(/[^a-z0-9]/g, '').trim();",
+        "    return absenMap[nName + '|' + nClass] || absenMap[nName + '|'] || 9999;",
+        "  }",
+        "  const rekSheet = ss.getSheetByName(NAMA_SHEET_REKAP);",
+        "  if (rekSheet && rekSheet.getLastRow() > 2) {",
+        "    const rRange = rekSheet.getRange(2, 1, rekSheet.getLastRow() - 1, rekSheet.getLastColumn());",
+        "    const rVals = rRange.getValues();",
+        "    rVals.sort(function(a, b) {",
+        "      const kA = String(a[2] || '').trim();",
+        "      const kB = String(b[2] || '').trim();",
+        "      if (kA !== kB) return kA.localeCompare(kB);",
+        "      const oA = getOrder(a[1], kA);",
+        "      const oB = getOrder(b[1], kB);",
+        "      if (oA !== oB) return oA - oB;",
+        "      return String(a[1] || '').localeCompare(String(b[1] || ''));",
+        "    });",
+        "    rRange.setValues(rVals);",
+        "  }",
+        "  const detSheet = ss.getSheetByName(NAMA_SHEET_DETAIL);",
+        "  if (detSheet && detSheet.getLastRow() > 2) {",
+        "    const dRange = detSheet.getRange(2, 1, detSheet.getLastRow() - 1, detSheet.getLastColumn());",
+        "    const dVals = dRange.getValues();",
+        "    dVals.sort(function(a, b) {",
+        "      const kA = String(a[2] || '').trim();",
+        "      const kB = String(b[2] || '').trim();",
+        "      if (kA !== kB) return kA.localeCompare(kB);",
+        "      const oA = getOrder(a[1], kA);",
+        "      const oB = getOrder(b[1], kB);",
+        "      if (oA !== oB) return oA - oB;",
+        "      const nA = String(a[1] || '').localeCompare(String(b[1] || ''));",
+        "      if (nA !== 0) return nA;",
+        "      return (Number(a[3]) || 0) - (Number(b[3]) || 0);",
+        "    });",
+        "    dRange.setValues(dVals);",
+        "  }",
         "}"
       ].join("\n");
     }
