@@ -209,12 +209,15 @@
         </div>
 
         <div class="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2">
-          <label for="input-batch-camera-single"
-            class="cursor-pointer inline-flex items-center justify-center gap-1.5 px-3 py-2.5 sm:py-2 rounded-xl bg-emerald-600 active:bg-emerald-700 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition-colors">
+          <button type="button" onclick="openBatchCameraChoiceModal()"
+            class="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 sm:py-2 rounded-xl bg-emerald-600 active:bg-emerald-700 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition-colors">
             <i data-lucide="camera" class="w-3.5 h-3.5"></i>
-            <span>Kamera 1 Foto Semua</span>
-          </label>
+            <span>Kamera (1 / 2 Lembar)</span>
+          </button>
           <input type="file" id="input-batch-camera-single" accept="image/*" capture="environment" class="hidden" onchange="handleBatchSingleSheetUpload(event)" />
+          <input type="file" id="input-batch-camera-two-1" accept="image/*" capture="environment" class="hidden" onchange="handleTwoSheetsStep1Upload(event)" />
+          <input type="file" id="input-batch-camera-two-2" accept="image/*" capture="environment" class="hidden" onchange="handleTwoSheetsStep2Upload(event)" />
+          <input type="file" id="input-batch-gallery-two" accept="image/*" multiple class="hidden" onchange="handleTwoSheetsGalleryUpload(event)" />
 
           <label for="input-batch-single"
             class="cursor-pointer inline-flex items-center justify-center gap-1.5 px-3 py-2.5 sm:py-2 rounded-xl bg-white active:bg-blue-50 hover:bg-blue-50 border border-blue-200 text-blue-900 text-xs font-bold transition-colors">
@@ -613,7 +616,8 @@
       questions: [],
       editingQuestionId: null,
       draftRubric: [],
-      sessionAnswers: {}, // { [questionId]: { imageDataUrl, mimeType, fileName, isSharedSheet, grading, loading, error } }
+      sessionAnswers: {}, // { [questionId]: { imageDataUrl, extraImageDataUrls, mimeType, fileName, isSharedSheet, grading, loading, error } }
+      twoSheetsDraft: null, // { sheet1: { dataUrl, mimeType, fileName }, sheet2: null }
       pgScores: [], // [{ nama, kelas, rawScore, maxRawScore, nilaiPg70 }]
       recaps: [],
       cloudConfig: {
@@ -1303,8 +1307,214 @@
 
     function resetCurrentStudentSession() {
       state.sessionAnswers = {};
+      state.twoSheetsDraft = null;
       renderScanTab();
       showToast("Foto & hasil pemeriksaan sementara direset.", "info");
+    }
+
+    function openBatchCameraChoiceModal() {
+      const activeQs = getActiveQuestions();
+      if (activeQs.length === 0) {
+        return showToast("Belum ada soal aktif di Tab 2.", "warning");
+      }
+
+      openModal(`
+        <div class="p-5 sm:p-6 space-y-4">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h3 class="text-base sm:text-lg font-extrabold text-slate-900">Pilih Mode Foto Lembar Jawaban</h3>
+              <p class="text-xs text-slate-500">Seluruh soal aktif (${activeQs.length} soal) langsung diperiksa sekaligus dalam 1 request AI (hemat kuota).</p>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-2 rounded-xl text-slate-400 hover:bg-slate-100">
+              <i data-lucide="x" class="w-5 h-5"></i>
+            </button>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button type="button" onclick="closeModal(); document.getElementById('input-batch-camera-single').click();"
+              class="p-4 rounded-2xl border-2 border-emerald-200 bg-emerald-50/60 hover:bg-emerald-100/70 text-left space-y-1.5 transition-colors">
+              <div class="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
+                <i data-lucide="file-text" class="w-5 h-5"></i>
+              </div>
+              <h4 class="text-sm font-extrabold text-emerald-950">1 Lembar Foto</h4>
+              <p class="text-xs text-emerald-800/80">Semua jawaban siswa berada dalam 1 halaman kertas foto.</p>
+            </button>
+
+            <button type="button" onclick="openTwoSheetsCaptureModal()"
+              class="p-4 rounded-2xl border-2 border-blue-200 bg-blue-50/60 hover:bg-blue-100/70 text-left space-y-1.5 transition-colors">
+              <div class="w-9 h-9 rounded-xl bg-[#1A47E8] text-white flex items-center justify-center">
+                <i data-lucide="files" class="w-5 h-5"></i>
+              </div>
+              <h4 class="text-sm font-extrabold text-blue-950">2 Lembar Foto</h4>
+              <p class="text-xs text-blue-800/80">Jawaban siswa terbagi di 2 halaman (misal halaman depan &amp; belakang).</p>
+            </button>
+          </div>
+        </div>
+      `);
+    }
+
+    function openTwoSheetsCaptureModal() {
+      const s1 = state.twoSheetsDraft?.sheet1;
+      const s2 = state.twoSheetsDraft?.sheet2;
+
+      openModal(`
+        <div class="p-5 sm:p-6 space-y-4">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h3 class="text-base sm:text-lg font-extrabold text-slate-900">Ambil 2 Lembar Foto Jawaban</h3>
+              <p class="text-xs text-slate-500">Potret Lembar 1 dan Lembar 2 secara berurutan, lalu AI memeriksa semua soal sekaligus.</p>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-2 rounded-xl text-slate-400 hover:bg-slate-100">
+              <i data-lucide="x" class="w-5 h-5"></i>
+            </button>
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <!-- Kartu Lembar 1 -->
+            <div class="p-3 rounded-2xl border ${s1 ? "border-emerald-300 bg-emerald-50/40" : "border-slate-200 bg-slate-50"} space-y-2.5 flex flex-col justify-between">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-extrabold text-slate-800">Lembar 1</span>
+                ${s1 ? `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-[10px] font-bold">Siap</span>` : `<span class="text-[10px] font-semibold text-slate-400">Belum ada</span>`}
+              </div>
+              ${
+                s1
+                  ? `<img src="${s1.dataUrl}" alt="Lembar 1" class="w-full h-32 object-cover rounded-xl border border-slate-200" />`
+                  : `<div class="h-32 rounded-xl border border-dashed border-slate-300 flex flex-col items-center justify-center text-slate-400 text-[11px] text-center p-2">Foto halaman pertama</div>`
+              }
+              <button type="button" onclick="document.getElementById('input-batch-camera-two-1').click()"
+                class="w-full py-2.5 px-3 rounded-xl bg-[#1A47E8] hover:bg-[#153AC4] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5">
+                <i data-lucide="camera" class="w-3.5 h-3.5"></i>
+                <span>${s1 ? "Foto Ulang 1" : "Potret Lembar 1"}</span>
+              </button>
+            </div>
+
+            <!-- Kartu Lembar 2 -->
+            <div class="p-3 rounded-2xl border ${s2 ? "border-emerald-300 bg-emerald-50/40" : "border-slate-200 bg-slate-50"} space-y-2.5 flex flex-col justify-between">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-extrabold text-slate-800">Lembar 2</span>
+                ${s2 ? `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-[10px] font-bold">Siap</span>` : `<span class="text-[10px] font-semibold text-slate-400">Belum ada</span>`}
+              </div>
+              ${
+                s2
+                  ? `<img src="${s2.dataUrl}" alt="Lembar 2" class="w-full h-32 object-cover rounded-xl border border-slate-200" />`
+                  : `<div class="h-32 rounded-xl border border-dashed border-slate-300 flex flex-col items-center justify-center text-slate-400 text-[11px] text-center p-2">Foto halaman kedua</div>`
+              }
+              <button type="button" onclick="document.getElementById('input-batch-camera-two-2').click()"
+                class="w-full py-2.5 px-3 rounded-xl ${s1 ? "bg-emerald-600 hover:bg-emerald-700 text-white" : "bg-slate-200 text-slate-700"} text-xs font-bold inline-flex items-center justify-center gap-1.5">
+                <i data-lucide="camera" class="w-3.5 h-3.5"></i>
+                <span>${s2 ? "Foto Ulang 2" : "Potret Lembar 2"}</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 pt-1 border-t border-slate-100">
+            <button type="button" onclick="document.getElementById('input-batch-gallery-two').click()"
+              class="py-2.5 px-3.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5">
+              <i data-lucide="images" class="w-3.5 h-3.5 text-[#1A47E8]"></i>
+              <span>Pilih 2 Foto dari Galeri</span>
+            </button>
+
+            <button type="button" onclick="applyTwoSheetsAndGrade()" ${!s1 || !s2 ? "disabled" : ""}
+              class="py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm inline-flex items-center justify-center gap-1.5 disabled:opacity-40">
+              <i data-lucide="sparkles" class="w-4 h-4"></i>
+              <span>Pasang &amp; Periksa Semua</span>
+            </button>
+          </div>
+        </div>
+      `);
+    }
+
+    async function handleTwoSheetsStep1Upload(event) {
+      const file = event.target.files?.[0];
+      if (!file) return;
+      try {
+        const compressed = await compressImageFile(file, 1150, 0.78);
+        state.twoSheetsDraft = {
+          ...(state.twoSheetsDraft || {}),
+          sheet1: { dataUrl: compressed.dataUrl, mimeType: compressed.mimeType, fileName: file.name }
+        };
+        openTwoSheetsCaptureModal();
+        showToast("Lembar 1 berhasil diambil! Lanjutkan potret Lembar 2.", "success");
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        event.target.value = "";
+      }
+    }
+
+    async function handleTwoSheetsStep2Upload(event) {
+      const file = event.target.files?.[0];
+      if (!file) return;
+      try {
+        const compressed = await compressImageFile(file, 1150, 0.78);
+        state.twoSheetsDraft = {
+          ...(state.twoSheetsDraft || {}),
+          sheet2: { dataUrl: compressed.dataUrl, mimeType: compressed.mimeType, fileName: file.name }
+        };
+        if (state.twoSheetsDraft.sheet1 && state.twoSheetsDraft.sheet2) {
+          await applyTwoSheetsAndGrade();
+        } else {
+          openTwoSheetsCaptureModal();
+        }
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        event.target.value = "";
+      }
+    }
+
+    async function handleTwoSheetsGalleryUpload(event) {
+      const files = Array.from(event.target.files || []);
+      if (files.length < 2) {
+        event.target.value = "";
+        return showToast("Pilih 2 file gambar sekaligus untuk mode 2 lembar.", "warning");
+      }
+      try {
+        const sorted = files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+        const c1 = await compressImageFile(sorted[0], 1150, 0.78);
+        const c2 = await compressImageFile(sorted[1], 1150, 0.78);
+        state.twoSheetsDraft = {
+          sheet1: { dataUrl: c1.dataUrl, mimeType: c1.mimeType, fileName: sorted[0].name },
+          sheet2: { dataUrl: c2.dataUrl, mimeType: c2.mimeType, fileName: sorted[1].name }
+        };
+        await applyTwoSheetsAndGrade();
+      } catch (err) {
+        showToast(err.message, "error");
+      } finally {
+        event.target.value = "";
+      }
+    }
+
+    async function applyTwoSheetsAndGrade() {
+      const s1 = state.twoSheetsDraft?.sheet1;
+      const s2 = state.twoSheetsDraft?.sheet2;
+      if (!s1 || !s2) return;
+
+      const activeQs = getActiveQuestions();
+      if (activeQs.length === 0) return showToast("Belum ada soal aktif di Tab 2.", "warning");
+
+      closeModal();
+      const splitIndex = Math.ceil(activeQs.length / 2);
+
+      activeQs.forEach((q, idx) => {
+        const isSecondHalf = idx >= splitIndex;
+        state.sessionAnswers[q.id] = {
+          imageDataUrl: isSecondHalf ? s2.dataUrl : s1.dataUrl,
+          extraImageDataUrls: [isSecondHalf ? s1.dataUrl : s2.dataUrl],
+          sheetLabels: ["Lembar 1", "Lembar 2"],
+          allSheetUrls: [s1.dataUrl, s2.dataUrl],
+          mimeType: "image/jpeg",
+          fileName: `${s1.fileName} + ${s2.fileName}`,
+          isSharedSheet: true,
+          grading: null,
+          loading: false,
+          error: ""
+        };
+      });
+
+      renderScanTab();
+      showToast("2 lembar foto dipasang ke seluruh soal aktif! Langsung memproses koreksi AI...", "success");
+      await gradeAllUploadedAnswers();
     }
 
     async function handleSingleAnswerUpload(qId, event) {
@@ -1434,6 +1644,14 @@ INSTRUKSI:
 4. Berikan catatan umpan balik singkat dan membangun dalam Bahasa Indonesia.`;
 
         const base64Data = ans.imageDataUrl.split(",")[1];
+        const imageParts = [{ inlineData: { mimeType: ans.mimeType || "image/jpeg", data: base64Data } }];
+        if (Array.isArray(ans.extraImageDataUrls)) {
+          ans.extraImageDataUrls.forEach((extraUrl) => {
+            if (extraUrl && extraUrl.includes("base64,")) {
+              imageParts.push({ inlineData: { mimeType: "image/jpeg", data: extraUrl.split(",")[1] } });
+            }
+          });
+        }
         const schema = {
           type: "OBJECT",
           properties: {
@@ -1446,7 +1664,7 @@ INSTRUKSI:
 
         const result = await callGeminiAPI({
           prompt,
-          parts: [{ inlineData: { mimeType: ans.mimeType || "image/jpeg", data: base64Data } }],
+          parts: imageParts,
           jsonSchema: schema
         });
 
@@ -1465,24 +1683,27 @@ INSTRUKSI:
       }
     }
 
-    // FITUR HEMAT KUOTA: 1 REQUEST SEKALIGUS UNTUK SEMUA SOAL YANG MEMAKAI FOTO YANG SAMA
     async function gradeAllUploadedAnswers() {
       const activeQs = getActiveQuestions();
-      const targetQs = activeQs.filter((q) => state.sessionAnswers[q.id]?.imageDataUrl);
+      const targetQs = activeQs.filter((q) => state.sessionAnswers[q.id]?.imageDataUrl && !state.sessionAnswers[q.id]?.grading);
       if (targetQs.length === 0) {
-        return showToast("Belum ada foto jawaban yang diunggah.", "warning");
+        return showToast("Semua soal berfoto sudah diperiksa atau belum ada foto yang diunggah.", "info");
       }
 
-      // Kelompokkan berdasarkan gambar identik (misal mode '1 Foto Semua')
+      // Kelompokkan berdasarkan set gambar identik (mendukung mode '1 Lembar' maupun '2 Lembar Foto')
       const groupsByImage = new Map();
       targetQs.forEach((q) => {
-        const imgUrl = state.sessionAnswers[q.id].imageDataUrl;
-        if (!groupsByImage.has(imgUrl)) groupsByImage.set(imgUrl, []);
-        groupsByImage.get(imgUrl).push(q);
+        const ans = state.sessionAnswers[q.id];
+        const sheetUrls = Array.isArray(ans.allSheetUrls) && ans.allSheetUrls.length > 0
+          ? ans.allSheetUrls
+          : [ans.imageDataUrl];
+        const groupKey = sheetUrls.join("||");
+        if (!groupsByImage.has(groupKey)) groupsByImage.set(groupKey, { sheetUrls, questions: [] });
+        groupsByImage.get(groupKey).questions.push(q);
       });
 
       let groupIndex = 0;
-      for (const [imgUrl, groupQuestions] of groupsByImage.entries()) {
+      for (const { sheetUrls, questions: groupQuestions } of groupsByImage.values()) {
         if (groupIndex > 0) {
           // Jeda 2.5 detik antar foto berbeda agar aman dari rate limit API gratis
           await new Promise((r) => setTimeout(r, 2500));
@@ -1494,7 +1715,7 @@ INSTRUKSI:
           continue;
         }
 
-        // Batch 1 request untuk banyak soal dalam 1 foto!
+        // Batch 1 request untuk banyak soal dalam 1 atau 2 lembar foto sekaligus!
         groupQuestions.forEach((q) => {
           state.sessionAnswers[q.id].loading = true;
           state.sessionAnswers[q.id].error = "";
@@ -1516,14 +1737,22 @@ ${rubrikStr}`;
             })
             .join("\n\n");
 
-          const prompt = `Anda adalah guru Matematika SMP Kelas 9. Dalam 1 lembar foto jawaban siswa berikut, periksa dan nilai sekaligus seluruh nomor soal di bawah ini secara objektif:
+          const sheetDesc = sheetUrls.length > 1
+            ? `${sheetUrls.length} lembar foto jawaban siswa berikut (Lembar 1 dan Lembar 2)`
+            : "1 lembar foto jawaban siswa berikut";
+
+          const prompt = `Anda adalah guru Matematika SMP Kelas 9. Dalam ${sheetDesc}, periksa dan nilai sekaligus seluruh nomor soal di bawah ini secara objektif:
 
 ${soalListPrompt}
 
 Kembalikan array JSON berisi hasil penilaian untuk setiap nomor soal yang diminta (${groupQuestions.map((q) => q.noSoal).join(", ")}).`;
 
-          const base64Data = imgUrl.split(",")[1];
-          const mimeType = state.sessionAnswers[groupQuestions[0].id].mimeType || "image/jpeg";
+          const imageParts = sheetUrls.map((u) => ({
+            inlineData: {
+              mimeType: "image/jpeg",
+              data: u.split(",")[1]
+            }
+          }));
           const schema = {
             type: "OBJECT",
             properties: {
@@ -1546,7 +1775,7 @@ Kembalikan array JSON berisi hasil penilaian untuk setiap nomor soal yang dimint
 
           const resObj = await callGeminiAPI({
             prompt,
-            parts: [{ inlineData: { mimeType, data: base64Data } }],
+            parts: imageParts,
             jsonSchema: schema
           });
 
@@ -1655,7 +1884,24 @@ Kembalikan array JSON berisi hasil penilaian untuk setiap nomor soal yang dimint
                     : `
                   <div class="space-y-3">
                     <div class="relative rounded-xl overflow-hidden border border-slate-200 bg-slate-900/5">
-                      <img src="${ans.imageDataUrl}" alt="Jawaban No ${escapeHtml(q.noSoal)}" class="w-full max-h-72 object-contain mx-auto" />
+                      ${
+                        Array.isArray(ans.allSheetUrls) && ans.allSheetUrls.length > 1
+                          ? `
+                        <div class="grid grid-cols-2 gap-1.5 p-1.5">
+                          ${ans.allSheetUrls
+                            .map(
+                              (u, sIdx) => `
+                            <div class="relative">
+                              <span class="absolute top-1.5 left-1.5 px-2 py-0.5 rounded-md bg-slate-900/75 text-white text-[10px] font-bold">Lembar ${sIdx + 1}</span>
+                              <img src="${u}" alt="Lembar ${sIdx + 1}" class="w-full h-56 object-contain rounded-lg bg-white" />
+                            </div>
+                          `
+                            )
+                            .join("")}
+                        </div>
+                      `
+                          : `<img src="${ans.imageDataUrl}" alt="Jawaban No ${escapeHtml(q.noSoal)}" class="w-full max-h-72 object-contain mx-auto" />`
+                      }
                       <button type="button" onclick="removeAnswerImage('${q.id}')"
                         class="absolute top-2.5 right-2.5 px-3 py-1.5 rounded-xl bg-slate-900/75 text-white text-xs font-bold hover:bg-rose-600 transition-colors">
                         Ganti Foto
