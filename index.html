@@ -594,8 +594,7 @@
     const DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbwpn7s0mX-bDVzrX9CcKUYWkwIWwVGMuEn6ff-XOHbAqwf9VJiGN-W_QNzULPNndRbJ/exec";
     const GEMINI_MODELS_PRIORITY = [
       "gemini-3-flash-preview",
-      "gemini-2.5-flash",
-      "gemini-2.5-flash-lite"
+      "gemini-3.5-flash-lite"
     ];
     const apiKey = ""; // Diisi otomatis oleh environment atau lewat pengaturan kustom
 
@@ -997,21 +996,24 @@
       for (let mIdx = 0; mIdx < GEMINI_MODELS_PRIORITY.length; mIdx++) {
         const modelName = GEMINI_MODELS_PRIORITY[mIdx];
 
-        for (let attempt = 0; attempt < candidateKeys.length; attempt++) {
-          const keyIndex = (activeApiKeyIndex + attempt) % candidateKeys.length;
+        for (let kOffset = 0; kOffset < candidateKeys.length; kOffset++) {
+          const keyIndex = (activeApiKeyIndex + kOffset) % candidateKeys.length;
           const currentKey = candidateKeys[keyIndex];
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent${currentKey ? `?key=${encodeURIComponent(currentKey)}` : ""}`;
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(currentKey)}`;
 
+          const contentParts = [{ text: prompt }, ...(Array.isArray(parts) ? parts : [])];
           const payload = {
-            contents: [{ parts: [{ text: prompt }, ...parts] }],
-            generationConfig: { temperature: 0.15 }
+            contents: [{ role: "user", parts: contentParts }],
+            generationConfig: {
+              temperature: 0.2
+            }
           };
           if (jsonSchema) {
             payload.generationConfig.responseMimeType = "application/json";
             payload.generationConfig.responseSchema = jsonSchema;
           }
 
-          // Maksimal 2 percobaan cepat (backoff 1.2s) untuk tiap model jika terjadi lonjakan trafik sementara (503)
+          // Maksimal 2 percobaan cepat (backoff 1.5s) untuk tiap model jika terjadi lonjakan trafik sementara (503)
           for (let retry = 0; retry < 2; retry++) {
             try {
               const res = await fetch(url, {
@@ -1023,12 +1025,26 @@
               const data = await res.json().catch(() => ({}));
               if (!res.ok) {
                 const errMsg = data?.error?.message || `HTTP ${res.status}`;
-                const isOverloaded = res.status === 503 || errMsg.toLowerCase().includes("high demand") || errMsg.toLowerCase().includes("overloaded");
+                const lowerErr = errMsg.toLowerCase();
+                const isModelUnavailable =
+                  res.status === 404 ||
+                  lowerErr.includes("no longer available") ||
+                  lowerErr.includes("not found") ||
+                  lowerErr.includes("not supported");
+                const isOverloaded =
+                  res.status === 503 ||
+                  lowerErr.includes("high demand") ||
+                  lowerErr.includes("overloaded");
+
+                if (isModelUnavailable) {
+                  lastError = new Error(errMsg);
+                  break; // Langsung lanjut ke model cadangan berikutnya tanpa mengulang model yang tidak tersedia
+                }
 
                 if (isOverloaded) {
                   lastError = new Error(errMsg);
                   if (retry === 0) {
-                    await new Promise((r) => setTimeout(r, 1200));
+                    await new Promise((r) => setTimeout(r, 1500));
                     continue;
                   }
                   // Langsung pindah ke model berikutnya yang tidak sibuk!
@@ -1040,7 +1056,7 @@
                   break; // Coba API key berikutnya
                 }
 
-                if (errMsg.toLowerCase().includes("permission denied")) {
+                if (lowerErr.includes("permission denied")) {
                   throw new Error("Izin API ditolak (Permission denied). Masukkan Gemini API Key gratis Anda di menu 'Sheets' (pojok kanan atas).");
                 }
                 throw new Error(errMsg);
