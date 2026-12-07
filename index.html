@@ -539,6 +539,11 @@
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-2 shrink-0">
+            <button type="button" id="btn-review-unmatched-pg" onclick="openPgMatchingModal()"
+              class="hidden inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-sm transition-colors">
+              <i data-lucide="user-check" class="w-3.5 h-3.5"></i>
+              <span>Cocokkan Nama PG (<span id="unmatched-pg-count">0</span>)</span>
+            </button>
             <button type="button" onclick="downloadPgExcelTemplate()"
               class="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold transition-colors">
               <i data-lucide="download" class="w-3.5 h-3.5"></i>
@@ -619,6 +624,8 @@
       sessionAnswers: {}, // { [questionId]: { imageDataUrl, extraImageDataUrls, mimeType, fileName, isSharedSheet, grading, loading, error } }
       twoSheetsDraft: null, // { sheet1: { dataUrl, mimeType, fileName }, sheet2: null }
       pgScores: [], // [{ nama, kelas, rawScore, maxRawScore, nilaiPg70 }]
+      unmatchedPgEntries: [], // [{ id, rawNama, rawKelas, rawScore, maxRawScore, nilaiPg70, suggestedStudent }]
+      pgNameAliases: {}, // { "normName|normClass": { nama, kelas } }
       recaps: [],
       cloudConfig: {
         gasUrl: DEFAULT_GAS_URL,
@@ -745,14 +752,288 @@
       found = list.find((p) => normalizeNameForMatch(p.nama) === targetName);
       if (found) return found;
 
-      // 3. Cocok sebagian nama (misal nama panggilan / tanpa gelar) dalam kelas yang sama
-      found = list.find((p) => {
-        const pName = normalizeNameForMatch(p.nama);
-        const pClass = normalizeClassForMatch(p.kelas);
-        const classOk = !targetClass || !pClass || pClass === targetClass;
-        return classOk && pName.length >= 4 && (targetName.includes(pName) || pName.includes(targetName));
+      return null;
+    }
+
+    function computeNameSimilarity(nameA, nameB) {
+      const a = normalizeNameForMatch(nameA);
+      const b = normalizeNameForMatch(nameB);
+      if (!a || !b) return 0;
+      if (a === b) return 1;
+      const tokensA = a.split(" ").filter((t) => t.length >= 2);
+      const tokensB = b.split(" ").filter((t) => t.length >= 2);
+      if (tokensA.length === 0 || tokensB.length === 0) return 0;
+      let matchCount = 0;
+      tokensA.forEach((ta) => {
+        if (tokensB.some((tb) => tb === ta || (ta.length >= 4 && tb.startsWith(ta)) || (tb.length >= 4 && ta.startsWith(tb)))) {
+          matchCount++;
+        }
       });
-      return found || null;
+      return matchCount / Math.max(tokensA.length, tokensB.length);
+    }
+
+    function findExactOrAliasedStudent(rawNama, rawKelas) {
+      const normName = normalizeNameForMatch(rawNama);
+      const normClass = normalizeClassForMatch(rawKelas);
+      const aliasKey = `${normName}|${normClass}`;
+      if (state.pgNameAliases && state.pgNameAliases[aliasKey]) {
+        return state.pgNameAliases[aliasKey];
+      }
+      if (!Array.isArray(state.students) || state.students.length === 0) {
+        return { nama: rawNama, kelas: rawKelas };
+      }
+      // 1. Cocok persis nama + kelas
+      let exact = state.students.find(
+        (s) => normalizeNameForMatch(s.nama) === normName && (!normClass || normalizeClassForMatch(s.kelas) === normClass)
+      );
+      if (exact) return exact;
+      // 2. Cocok persis nama saja (jika siswa salah pilih kelas di GForm)
+      exact = state.students.find((s) => normalizeNameForMatch(s.nama) === normName);
+      if (exact) return exact;
+      return null;
+    }
+
+    function findBestStudentSuggestion(rawNama, rawKelas) {
+      if (!Array.isArray(state.students) || state.students.length === 0) return null;
+      const normClass = normalizeClassForMatch(rawKelas);
+      let best = null;
+      let bestScore = 0;
+      state.students.forEach((s) => {
+        let score = computeNameSimilarity(rawNama, s.nama);
+        if (normClass && normalizeClassForMatch(s.kelas) === normClass) {
+          score += 0.25;
+        }
+        if (score > bestScore && score >= 0.45) {
+          bestScore = score;
+          best = s;
+        }
+      });
+      return best;
+    }
+
+    function reconcileIncomingPgEntries(rawEntries, options = {}) {
+      const matchedMap = new Map();
+      const unmatchedList = [];
+
+      // Pertahankan data PG lama yang sudah terverifikasi
+      (state.pgScores || []).forEach((oldItem) => {
+        const k = `${normalizeNameForMatch(oldItem.nama)}|${normalizeClassForMatch(oldItem.kelas)}`;
+        matchedMap.set(k, oldItem);
+      });
+
+      (rawEntries || []).forEach((entry, idx) => {
+        const official = findExactOrAliasedStudent(entry.nama, entry.kelas);
+        if (official) {
+          const finalNama = official.nama;
+          const finalKelas = official.kelas || entry.kelas || "-";
+          const k = `${normalizeNameForMatch(finalNama)}|${normalizeClassForMatch(finalKelas)}`;
+          const prev = matchedMap.get(k);
+          if (!prev || entry.nilaiPg70 >= prev.nilaiPg70) {
+            matchedMap.set(k, {
+              nama: finalNama,
+              kelas: finalKelas,
+              rawScore: entry.rawScore,
+              maxRawScore: entry.maxRawScore,
+              nilaiPg70: entry.nilaiPg70
+            });
+          }
+        } else {
+          const suggestion = findBestStudentSuggestion(entry.nama, entry.kelas);
+          unmatchedList.push({
+            id: `unm_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+            rawNama: entry.nama,
+            rawKelas: entry.kelas || "-",
+            rawScore: entry.rawScore,
+            maxRawScore: entry.maxRawScore,
+            nilaiPg70: entry.nilaiPg70,
+            suggestedStudent: suggestion ? `${suggestion.nama}|||${suggestion.kelas}` : ""
+          });
+        }
+      });
+
+      state.pgScores = Array.from(matchedMap.values());
+      state.unmatchedPgEntries = unmatchedList;
+      state.recaps = normalizeAndMergeRecaps(state.recaps);
+      persistState();
+
+      if (unmatchedList.length > 0 && !options.silentModal) {
+        openPgMatchingModal();
+      }
+      return { matchedCount: state.pgScores.length, unmatchedCount: unmatchedList.length };
+    }
+
+    function openPgMatchingModal() {
+      const list = state.unmatchedPgEntries || [];
+      if (list.length === 0) {
+        return showToast("Semua nama dari Google Form sudah cocok dengan Daftar Siswa!", "success");
+      }
+
+      const sortedStudents = [...(state.students || [])].sort((a, b) => {
+        const cmpK = String(a.kelas || "").localeCompare(String(b.kelas || ""), "id", { numeric: true });
+        if (cmpK !== 0) return cmpK;
+        return String(a.nama || "").localeCompare(String(b.nama || ""), "id");
+      });
+
+      openModal(`
+        <div class="p-5 sm:p-6 space-y-4">
+          <div class="flex items-start justify-between gap-3">
+            <div>
+              <div class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-extrabold mb-1">
+                <i data-lucide="alert-triangle" class="w-3.5 h-3.5"></i>
+                <span>Verifikasi Pencocokan Nama (${list.length} Data)</span>
+              </div>
+              <h3 class="text-base sm:text-lg font-extrabold text-slate-900">Cocokkan Nama Google Form dengan Daftar Siswa</h3>
+              <p class="text-xs text-slate-500 mt-0.5">
+                Nama berikut tidak ditemukan persis di Daftar Siswa. Pilih nama siswa resmi yang sesuai sebelum nilainya diinputkan ke Rekap.
+              </p>
+            </div>
+            <button type="button" onclick="closeModal()" class="p-2 rounded-xl text-slate-400 hover:bg-slate-100 shrink-0">
+              <i data-lucide="x" class="w-5 h-5"></i>
+            </button>
+          </div>
+
+          <div class="space-y-3 max-h-[55vh] overflow-y-auto custom-scroll pr-1">
+            ${list
+              .map((item, idx) => {
+                const optionsHtml = sortedStudents
+                  .map((s) => {
+                    const val = `${s.nama}|||${s.kelas}`;
+                    const isSelected = item.suggestedStudent === val ? "selected" : "";
+                    return `<option value="${escapeHtml(val)}" ${isSelected}>${escapeHtml(s.nama)} (${escapeHtml(s.kelas || "-")})</option>`;
+                  })
+                  .join("");
+
+                return `
+                  <div class="p-3.5 rounded-2xl border border-amber-200/90 bg-amber-50/40 space-y-2.5">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span class="text-[10px] font-bold uppercase text-slate-400">Input di Google Form:</span>
+                        <div class="text-xs sm:text-sm font-extrabold text-slate-900">
+                          ${escapeHtml(item.rawNama)}
+                          <span class="ml-1 px-2 py-0.5 rounded-md bg-white border border-slate-200 text-[11px] font-bold text-slate-600">${escapeHtml(item.rawKelas)}</span>
+                        </div>
+                      </div>
+                      <div class="text-right">
+                        <span class="block text-[10px] font-bold text-emerald-700">Skor PG</span>
+                        <span class="text-xs font-extrabold text-emerald-800">${formatScore(item.rawScore)} / 40 → ${formatScore(item.nilaiPg70)}</span>
+                      </div>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                      <div class="sm:col-span-9">
+                        <select id="pg-match-select-${idx}"
+                          class="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/30">
+                          <option value="">— Abaikan / Jangan Inputkan —</option>
+                          ${optionsHtml}
+                        </select>
+                      </div>
+                      <div class="sm:col-span-3">
+                        <button type="button" onclick="applySinglePgMatch(${idx})"
+                          class="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors">
+                          Inputkan
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+
+          <div class="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 pt-2 border-t border-slate-200">
+            <button type="button" onclick="ignoreAllUnmatchedPg()"
+              class="py-2.5 px-4 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-600 text-xs font-bold">
+              Abaikan Semua Sisa
+            </button>
+            <button type="button" onclick="applyAllSelectedPgMatches()"
+              class="py-2.5 px-5 rounded-xl bg-[#1A47E8] hover:bg-[#153AC4] text-white text-xs font-bold shadow-sm inline-flex items-center justify-center gap-1.5">
+              <i data-lucide="check-check" class="w-4 h-4"></i>
+              <span>Simpan Semua yang Sudah Dicocokkan</span>
+            </button>
+          </div>
+        </div>
+      `);
+    }
+
+    function commitMatchedPgItem(item, selectedVal) {
+      if (!selectedVal) return false;
+      const [officialNama, officialKelas] = selectedVal.split("|||");
+      if (!officialNama) return false;
+
+      const aliasKey = `${normalizeNameForMatch(item.rawNama)}|${normalizeClassForMatch(item.rawKelas)}`;
+      state.pgNameAliases[aliasKey] = { nama: officialNama, kelas: officialKelas || item.rawKelas };
+
+      const targetKey = `${normalizeNameForMatch(officialNama)}|${normalizeClassForMatch(officialKelas)}`;
+      const existingIdx = state.pgScores.findIndex(
+        (p) => `${normalizeNameForMatch(p.nama)}|${normalizeClassForMatch(p.kelas)}` === targetKey
+      );
+      const record = {
+        nama: officialNama,
+        kelas: officialKelas || item.rawKelas,
+        rawScore: item.rawScore,
+        maxRawScore: item.maxRawScore,
+        nilaiPg70: item.nilaiPg70
+      };
+      if (existingIdx >= 0) {
+        if (record.nilaiPg70 >= state.pgScores[existingIdx].nilaiPg70) {
+          state.pgScores[existingIdx] = record;
+        }
+      } else {
+        state.pgScores.push(record);
+      }
+      return true;
+    }
+
+    function applySinglePgMatch(idx) {
+      const item = state.unmatchedPgEntries[idx];
+      const selectEl = document.getElementById(`pg-match-select-${idx}`);
+      if (!item || !selectEl) return;
+      if (!selectEl.value) {
+        return showToast("Pilih nama siswa yang sesuai pada dropdown terlebih dahulu.", "warning");
+      }
+      commitMatchedPgItem(item, selectEl.value);
+      state.unmatchedPgEntries.splice(idx, 1);
+      state.recaps = normalizeAndMergeRecaps(state.recaps);
+      persistState();
+      renderRekapTab();
+      if (state.unmatchedPgEntries.length > 0) {
+        openPgMatchingModal();
+      } else {
+        closeModal();
+        showToast("Semua nama PG berhasil dicocokkan dan diinputkan ke Rekap!", "success");
+      }
+    }
+
+    function applyAllSelectedPgMatches() {
+      const remaining = [];
+      let appliedCount = 0;
+      (state.unmatchedPgEntries || []).forEach((item, idx) => {
+        const selectEl = document.getElementById(`pg-match-select-${idx}`);
+        const chosen = selectEl ? selectEl.value : item.suggestedStudent;
+        if (chosen && commitMatchedPgItem(item, chosen)) {
+          appliedCount++;
+        } else {
+          remaining.push(item);
+        }
+      });
+      state.unmatchedPgEntries = remaining;
+      state.recaps = normalizeAndMergeRecaps(state.recaps);
+      persistState();
+      renderRekapTab();
+      closeModal();
+      if (appliedCount > 0) {
+        showToast(`${appliedCount} nama PG berhasil dicocokkan & dimasukkan ke Rekap!`, "success");
+      } else {
+        showToast("Tidak ada nama yang dipilih untuk dicocokkan.", "info");
+      }
+    }
+
+    function ignoreAllUnmatchedPg() {
+      state.unmatchedPgEntries = [];
+      persistState();
+      renderRekapTab();
+      closeModal();
+      showToast("Sisa nama yang tidak cocok diabaikan.", "info");
     }
 
     function getStudentAbsenOrderMap() {
@@ -882,6 +1163,8 @@
           if (parsed.currentStudentClass) state.currentStudentClass = parsed.currentStudentClass;
           if (Array.isArray(parsed.questions)) state.questions = parsed.questions;
           if (Array.isArray(parsed.pgScores)) state.pgScores = parsed.pgScores;
+          if (Array.isArray(parsed.unmatchedPgEntries)) state.unmatchedPgEntries = parsed.unmatchedPgEntries;
+          if (parsed.pgNameAliases && typeof parsed.pgNameAliases === "object") state.pgNameAliases = parsed.pgNameAliases;
           if (Array.isArray(parsed.recaps)) state.recaps = normalizeAndMergeRecaps(parsed.recaps);
           if (parsed.cloudConfig) {
             state.cloudConfig = {
@@ -2638,11 +2921,13 @@ ${teksSoal}`;
             return showToast("Tidak ditemukan kolom Nama & Skor PG yang valid pada file.", "warning");
           }
 
-          state.pgScores = importedPg;
-          state.recaps = normalizeAndMergeRecaps(state.recaps);
-          persistState();
+          const { matchedCount, unmatchedCount } = reconcileIncomingPgEntries(importedPg);
           renderRekapTab();
-          showToast(`${importedPg.length} nilai PG dari '${targetSheetName}' berhasil dimuat & dikonversi ke skala 70!`, "success");
+          if (unmatchedCount > 0) {
+            showToast(`${matchedCount} siswa cocok otomatis. Silakan verifikasi ${unmatchedCount} nama yang berbeda.`, "warning");
+          } else {
+            showToast(`${matchedCount} nilai PG dari '${targetSheetName}' cocok semua & dikonversi ke skala 70!`, "success");
+          }
         } catch (err) {
           showToast("Gagal membaca file PG: " + err.message, "error");
         } finally {
@@ -2666,11 +2951,23 @@ ${teksSoal}`;
       const thead = document.getElementById("rekap-table-head");
       const tbody = document.getElementById("rekap-table-body");
       const pgStatusEl = document.getElementById("pg-sync-status-text");
+      const unmatchedBtn = document.getElementById("btn-review-unmatched-pg");
+      const unmatchedCountEl = document.getElementById("unmatched-pg-count");
       const nos = getAllRecapQuestionNumbers();
 
+      const pendingUnmatched = (state.unmatchedPgEntries || []).length;
+      if (unmatchedBtn && unmatchedCountEl) {
+        unmatchedCountEl.textContent = String(pendingUnmatched);
+        unmatchedBtn.classList.toggle("hidden", pendingUnmatched === 0);
+      }
+
       if (pgStatusEl) {
-        if (state.pgScores.length > 0) {
-          pgStatusEl.innerHTML = `<strong class="text-emerald-700">${state.pgScores.length} data nilai PG aktif</strong> (40 soal × 1 poin → dikonversi otomatis ke skala maksimal 70) dan otomatis digabung ke nilai akhir siswa.`;
+        if (state.pgScores.length > 0 || pendingUnmatched > 0) {
+          pgStatusEl.innerHTML = `<strong class="text-emerald-700">${state.pgScores.length} data nilai PG terverifikasi</strong> (40 soal × 1 poin → dikonversi ke skala 70)${
+            pendingUnmatched > 0
+              ? ` · <strong class="text-amber-700">${pendingUnmatched} nama menunggu pencocokan</strong>.`
+              : "."
+          }`;
         } else {
           pgStatusEl.innerHTML = `Otomatis membaca tab <strong>${escapeHtml(state.cloudConfig.pgSheetName || "Form Responses 1")}</strong> di Spreadsheet saat menekan <strong>Tarik Sheets</strong>, atau unggah Excel/CSV Google Form di samping.`;
         }
@@ -2711,9 +3008,12 @@ ${teksSoal}`;
                 </div>
                 <div class="grid grid-cols-2 gap-2 text-xs">
                   <div class="px-3 py-2 rounded-xl bg-emerald-50/80 border border-emerald-100">
-                    <span class="block text-[10px] font-bold text-emerald-700">PG (Maks 70)</span>
-                    <strong class="text-sm font-extrabold text-emerald-800">${hasPg ? formatScore(r.nilaiPg) : "-"}</strong>
-                    ${r.pgRawScore !== null && r.pgRawScore !== undefined ? `<span class="text-[10px] text-emerald-600"> (${r.pgRawScore}/40)</span>` : ""}
+                    <span class="block text-[10px] font-bold text-emerald-700">PG Asli (40) → ×1,75 (70)</span>
+                    <div class="flex items-baseline gap-1.5 mt-0.5">
+                      <span class="text-xs font-bold text-emerald-700">${r.pgRawScore !== null && r.pgRawScore !== undefined ? formatScore(r.pgRawScore) : "-"}</span>
+                      <span class="text-[10px] text-emerald-500">→</span>
+                      <strong class="text-sm font-extrabold text-emerald-800">${hasPg ? formatScore(r.nilaiPg) : "-"}</strong>
+                    </div>
                   </div>
                   <div class="px-3 py-2 rounded-xl bg-blue-50/80 border border-blue-100">
                     <span class="block text-[10px] font-bold text-[#1A47E8]">Uraian (Maks 30)</span>
@@ -2745,7 +3045,8 @@ ${teksSoal}`;
             <th class="py-3.5 px-4">No</th>
             <th class="py-3.5 px-4">Nama Siswa</th>
             <th class="py-3.5 px-3">Kelas</th>
-            <th class="py-3.5 px-3 text-center text-emerald-700 bg-emerald-50/60">PG (Maks 70)</th>
+            <th class="py-3.5 px-3 text-center text-teal-700 bg-teal-50/60">PG Asli (Maks 40)</th>
+            <th class="py-3.5 px-3 text-center text-emerald-700 bg-emerald-50/60">PG ×1,75 (Maks 70)</th>
             ${nos.map((no) => `<th class="py-3.5 px-2.5 text-center">No. ${escapeHtml(no)}</th>`).join("")}
             <th class="py-3.5 px-3 text-center text-[#1A47E8]">Uraian (${formatScore(state.bobotUraianMaks)})</th>
             <th class="py-3.5 px-4 text-center text-emerald-800 bg-emerald-50/80">Nilai Akhir (100)</th>
@@ -2758,13 +3059,17 @@ ${teksSoal}`;
         tbody.innerHTML = state.recaps
           .map((r, idx) => {
             const hasPg = r.nilaiPg !== null && r.nilaiPg !== undefined;
+            const hasRawPg = r.pgRawScore !== null && r.pgRawScore !== undefined;
             return `
             <tr class="hover:bg-slate-50/80 transition-colors">
               <td class="py-3 px-4 font-semibold text-slate-500">${idx + 1}</td>
               <td class="py-3 px-4 font-bold text-slate-900">${escapeHtml(r.nama)}</td>
               <td class="py-3 px-3"><span class="px-2.5 py-1 rounded-lg bg-slate-100 text-xs font-bold text-slate-700">${escapeHtml(r.kelas)}</span></td>
-              <td class="py-3 px-3 text-center font-bold text-emerald-700 bg-emerald-50/30">
-                ${hasPg ? `${formatScore(r.nilaiPg)} <span class="block text-[10px] font-normal text-slate-400">(${r.pgRawScore}/40)</span>` : `<span class="text-slate-300">-</span>`}
+              <td class="py-3 px-3 text-center font-bold text-teal-700 bg-teal-50/30">
+                ${hasRawPg ? formatScore(r.pgRawScore) : `<span class="text-slate-300">-</span>`}
+              </td>
+              <td class="py-3 px-3 text-center font-extrabold text-emerald-700 bg-emerald-50/30">
+                ${hasPg ? formatScore(r.nilaiPg) : `<span class="text-slate-300">-</span>`}
               </td>
               ${nos
                 .map((no) => {
@@ -2810,7 +3115,7 @@ ${teksSoal}`;
 
       const hasPg = r.nilaiPg !== null && r.nilaiPg !== undefined;
       const pgLine = hasPg
-        ? `• Nilai Pilihan Ganda (70%): *${formatScore(r.nilaiPg)}* / 70 (Benar ${r.pgRawScore}/40)\n`
+        ? `• Nilai Asli PG (Maks 40): *${formatScore(r.pgRawScore ?? 0)}*\n• Nilai Konversi PG (×1,75 / Maks 70): *${formatScore(r.nilaiPg)}*\n`
         : "";
 
       const msg = `*HASIL PSAS MATEMATIKA KELAS 9*\nNama: *${r.nama}*\nKelas: *${r.kelas}*\n\n${pgLine}*Rincian Uraian (30%):*\n${lines}\n• Total Skor Uraian: *${formatScore(r.totalSkor)}* / ${formatScore(state.bobotUraianMaks)}\n\n*NILAI AKHIR PSAS: ${formatScore(r.nilaiAkhir)} / 100*`;
@@ -2880,8 +3185,8 @@ ${teksSoal}`;
           "No",
           "Nama Siswa",
           "Kelas",
-          "Benar PG (40)",
-          "Nilai PG (70)",
+          "Nilai Asli PG (Maks 40)",
+          "Nilai Konversi PG (×1,75 / Maks 70)",
           ...nos.map((n) => `Uraian No. ${n}`),
           `Total Uraian (${formatScore(state.bobotUraianMaks)})`,
           "Nilai Akhir (100)"
@@ -3329,16 +3634,17 @@ ${teksSoal}`;
         "  let rekSheet = ss.getSheetByName(NAMA_SHEET_REKAP);",
         "  if (!rekSheet) {",
         "    rekSheet = ss.insertSheet(NAMA_SHEET_REKAP);",
-        "    rekSheet.appendRow(['Waktu Update', 'Nama Siswa', 'Kelas', 'Nilai PG (70)', 'Nilai Uraian (30)', 'Nilai Akhir (100)', 'Rincian Skor Uraian', 'Link Foto Drive']);",
-        "    rekSheet.getRange(1, 1, 1, 8).setBackground('#1A47E8').setFontColor('#FFFFFF').setFontWeight('bold');",
+        "    rekSheet.appendRow(['Waktu Update', 'Nama Siswa', 'Kelas', 'Nilai Asli PG (Maks 40)', 'Nilai PG Konversi (x1,75 / Maks 70)', 'Nilai Uraian (30)', 'Nilai Akhir (100)', 'Rincian Skor Uraian', 'Link Foto Drive']);",
+        "    rekSheet.getRange(1, 1, 1, 9).setBackground('#1A47E8').setFontColor('#FFFFFF').setFontWeight('bold');",
         "    rekSheet.setFrozenRows(1);",
-        "  } else if (rekSheet.getLastColumn() < 8) {",
-        "    rekSheet.getRange(1, 1, 1, 8).setValues([['Waktu Update', 'Nama Siswa', 'Kelas', 'Nilai PG (70)', 'Nilai Uraian (30)', 'Nilai Akhir (100)', 'Rincian Skor Uraian', 'Link Foto Drive']]);",
-        "    rekSheet.getRange(1, 1, 1, 8).setBackground('#1A47E8').setFontColor('#FFFFFF').setFontWeight('bold');",
+        "  } else if (rekSheet.getLastColumn() < 9) {",
+        "    rekSheet.getRange(1, 1, 1, 9).setValues([['Waktu Update', 'Nama Siswa', 'Kelas', 'Nilai Asli PG (Maks 40)', 'Nilai PG Konversi (x1,75 / Maks 70)', 'Nilai Uraian (30)', 'Nilai Akhir (100)', 'Rincian Skor Uraian', 'Link Foto Drive']]);",
+        "    rekSheet.getRange(1, 1, 1, 9).setBackground('#1A47E8').setFontColor('#FFFFFF').setFontWeight('bold');",
         "  }",
         "",
         "  const pgList = bacaResponPgDariGoogleForm(ss);",
         "  const matchedPg = cariNilaiPgSiswa(pgList, nama, kelas);",
+        "  const nilaiPgAsli = matchedPg ? matchedPg.rawScore : (recap.pgRawScore !== undefined && recap.pgRawScore !== null ? Number(recap.pgRawScore) : 0);",
         "  const nilaiPg = matchedPg ? matchedPg.nilaiPg70 : (Number(recap.nilaiPg) || 0);",
         "  const nilaiUraian = Number(recap.totalSkor) || 0;",
         "  const nilaiAkhir = Math.round((nilaiPg + nilaiUraian) * 100) / 100;",
@@ -3355,13 +3661,13 @@ ${teksSoal}`;
         "      break;",
         "    }",
         "  }",
-        "  const rekData = [waktu, nama, kelas, nilaiPg, nilaiUraian, nilaiAkhir, rincianStr, linksStr];",
-        "  if (foundRekRow > 0) rekSheet.getRange(foundRekRow, 1, 1, 8).setValues([rekData]);",
+        "  const rekData = [waktu, nama, kelas, nilaiPgAsli, nilaiPg, nilaiUraian, nilaiAkhir, rincianStr, linksStr];",
+        "  if (foundRekRow > 0) rekSheet.getRange(foundRekRow, 1, 1, 9).setValues([rekData]);",
         "  else rekSheet.appendRow(rekData);",
         "",
         "  urutkanSheetRekapDanDetail(ss);",
         "",
-        "  return { driveLinks: driveLinks, nilaiPg: nilaiPg, nilaiAkhir: nilaiAkhir };",
+        "  return { driveLinks: driveLinks, nilaiPgAsli: nilaiPgAsli, nilaiPg: nilaiPg, nilaiAkhir: nilaiAkhir };",
         "}",
         "",
         "function urutkanSheetRekapDanDetail(ss) {",
@@ -3562,6 +3868,7 @@ ${teksSoal}`;
             action: "sync_recap",
             nama: recap.nama,
             kelas: recap.kelas,
+            pgRawScore: recap.pgRawScore,
             nilaiPg: recap.nilaiPg,
             totalSkor: recap.totalSkor,
             nilaiAkhir: recap.nilaiAkhir,
@@ -3637,9 +3944,6 @@ ${teksSoal}`;
         }
 
         const { config, recaps, pgScores } = json.data;
-        if (Array.isArray(pgScores) && pgScores.length > 0) {
-          state.pgScores = pgScores;
-        }
         if (config) {
           if (config.bobotUraianMaks) state.bobotUraianMaks = Number(config.bobotUraianMaks);
           if (config.targetJumlahSoal) state.targetJumlahSoal = Number(config.targetJumlahSoal);
@@ -3657,6 +3961,11 @@ ${teksSoal}`;
             state.questions = config.questions;
           }
         }
+        let unmatchedPgCount = 0;
+        if (Array.isArray(pgScores) && pgScores.length > 0) {
+          const recRes = reconcileIncomingPgEntries(pgScores, { silentModal: Boolean(options.silent) });
+          unmatchedPgCount = recRes.unmatchedCount;
+        }
         if (Array.isArray(recaps) && recaps.length > 0) {
           state.recaps = normalizeAndMergeRecaps([...state.recaps, ...recaps]);
         } else if (state.recaps.length > 0) {
@@ -3672,7 +3981,9 @@ ${teksSoal}`;
         if (!options.silent) {
           const jmlSiswa = Array.isArray(config?.students) ? config.students.length : state.students.length;
           const jmlPg = state.pgScores.length;
-          if (jmlSiswa > 0 || jmlPg > 0) {
+          if (unmatchedPgCount > 0) {
+            showToast(`Memuat ${jmlPg} PG cocok & ${unmatchedPgCount} nama perlu dicocokkan terlebih dahulu.`, "warning");
+          } else if (jmlSiswa > 0 || jmlPg > 0) {
             showToast(`Berhasil memuat ${jmlSiswa} siswa & ${jmlPg} nilai PG (skala 70) dari Google Sheets!`, "success");
           } else {
             showToast("Terhubung ke Sheets, namun tab 'Daftar Siswa' & 'Form Responses 1' belum berisi data.", "warning");
